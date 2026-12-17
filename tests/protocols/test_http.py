@@ -1254,6 +1254,33 @@ async def test_httptools_http10_keep_alive_disabled() -> None:
     assert b"connection: close\r\n" in protocol.transport.buffer.lower()
 
 
+@skip_if_no_httptools
+@pytest.mark.parametrize(
+    ("request_bytes", "expect_chunked"),
+    [
+        pytest.param(HTTP10_GET_REQUEST, False, id="http10"),
+        pytest.param(SIMPLE_GET_REQUEST, True, id="http11"),
+    ],
+)
+async def test_httptools_streaming_response_not_chunked_for_http10(request_bytes: bytes, expect_chunked: bool) -> None:
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": b"Hello, ", "more_body": True})
+        await send({"type": "http.response.body", "body": b"world", "more_body": False})
+
+    protocol = get_connected_protocol(app, HttpToolsProtocol, access_log=False)
+    protocol.data_received(request_bytes)
+    await protocol.loop.run_one()
+
+    buffer = protocol.transport.buffer
+    assert (b"transfer-encoding: chunked" in buffer.lower()) is expect_chunked
+    if expect_chunked:
+        assert buffer.endswith(b"7\r\nHello, \r\n5\r\nworld\r\n0\r\n\r\n")
+    else:
+        assert buffer.endswith(b"\r\n\r\nHello, world")
+        assert protocol.transport.is_closing()
+
+
 async def test_close_connection_with_multiple_requests(http_protocol_cls: type[HTTPProtocol]):
     app = Response("Hello, world", media_type="text/plain")
 

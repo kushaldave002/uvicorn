@@ -429,7 +429,7 @@ class RequestResponseCycle:
         self.response_started = False
         self.response_complete = False
         self.chunked_encoding: bool | None = None
-        self.expected_content_length = 0
+        self.expected_content_length: int | None = 0
 
     # ASGI exception wrapper
     async def run_asgi(self, app: ASGI3Application) -> None:
@@ -532,8 +532,14 @@ class RequestResponseCycle:
 
             if self.chunked_encoding is None and self.scope["method"] != "HEAD" and status_code not in (204, 304):
                 # Neither content-length nor transfer-encoding specified
-                self.chunked_encoding = True
-                content.append(b"transfer-encoding: chunked\r\n")
+                if self.scope["http_version"] == "1.0":
+                    # Chunked transfer coding is not allowed for HTTP/1.0 clients
+                    # (RFC 9112, section 6.1): stream the body and close the connection.
+                    self.chunked_encoding = False
+                    self.expected_content_length = None
+                else:
+                    self.chunked_encoding = True
+                    content.append(b"transfer-encoding: chunked\r\n")
 
             content.append(b"\r\n")
             self.transport.write(b"".join(content))
@@ -557,6 +563,9 @@ class RequestResponseCycle:
                 if not more_body:
                     content.append(b"0\r\n\r\n")
                 self.transport.write(b"".join(content))
+            elif self.expected_content_length is None:
+                # HTTP/1.0 streaming response without Content-Length: close-delimited.
+                self.transport.write(body)
             else:
                 num_bytes = len(body)
                 if num_bytes > self.expected_content_length:
@@ -567,7 +576,7 @@ class RequestResponseCycle:
 
             # Handle response completion
             if not more_body:
-                if self.expected_content_length != 0:
+                if self.expected_content_length not in (0, None):
                     raise RuntimeError("Response content shorter than Content-Length")
                 self.response_complete = True
                 self.message_event.set()
